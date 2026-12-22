@@ -2,10 +2,10 @@ import asyncio
 import json
 import logging
 import os
-import re
+import random
 import time
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -30,11 +30,8 @@ except Exception:
     DATA_DIR = "."
 DATA_FILE = os.path.join(DATA_DIR, "fortune_data.json")
 
-URLS = [
-    "https://nloto.ru/lottery/fortune/history",
-    "https://nloto.ru/lottery/summa-fortuny/history",
-    "https://nloto.ru/lottery/fortune",
-]
+# API Национальной лотереи для "Суммы Фортуны"
+API_URL = "https://nloto.ru/api/v2/products/104011/draws/history"
 
 HEADERS = {
     "User-Agent": (
@@ -42,27 +39,25 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Mobile Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "ru-RU,ru;q=0.9",
     "Referer": "https://nloto.ru/",
 }
 
 START_TIME = time.time()
-LAST_POLL_TIME = 0.0
 LAST_ERROR = "—"
 
 # ================== ХРАНИЛИЩЕ ==================
 def load_data() -> dict:
     if not os.path.exists(DATA_FILE):
-        return {"last_sig": None, "archive": {}}
+        return {"archive": {}}
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
-            d.setdefault("last_sig", None)
             d.setdefault("archive", {})
             return d
     except Exception:
-        return {"last_sig": None, "archive": {}}
+        return {"archive": {}}
 
 def save_data(d: dict) -> None:
     tmp = DATA_FILE + ".tmp"
@@ -75,10 +70,9 @@ def merge_archive(found: List[Tuple[str, int]]) -> None:
     arch = d["archive"]
     for draw_id, s in found:
         arch[str(draw_id)] = int(s)
+    # Оставляем 300 последних тиражей
     items = sorted(arch.items(), key=lambda kv: int(kv[0]), reverse=True)[:300]
     d["archive"] = {k: v for k, v in items}
-    if items:
-        d["last_sig"] = f"{items[0][0]}:{items[0][1]}"
     save_data(d)
 
 def get_archive_sorted() -> List[Tuple[str, int]]:
@@ -86,122 +80,104 @@ def get_archive_sorted() -> List[Tuple[str, int]]:
     items = sorted(d["archive"].items(), key=lambda kv: int(kv[0]), reverse=True)
     return [(k, int(v)) for k, v in items]
 
-# ================== ПАРСИНГ БЕЗ BS4 ==================
-def strip_html(html_text: str) -> str:
-    html_text = re.sub(r"(?is)<script.*?</script>", " ", html_text)
-    html_text = re.sub(r"(?is)<style.*?</style>", " ", html_text)
-    text = re.sub(r"<[^>]+>", " ", html_text)
-    text = re.sub(r"\s+", " ", text)
-    return text
+# ================== ПАРСИНГ JSON API ==================
+def parse_api_response(data: Any) -> List[Tuple[str, int]]:
+    """
+    Извлекает из ответа API список (номер тиража, сумма).
+    Сумма считается как сумма чисел в combination.main.
+    """
+    result: List[Tuple[str, int]] = []
 
-def walk_json_for_fortune(obj, out: Dict[str, int]) -> None:
-    if isinstance(obj, dict):
-        draw_id = None
-        for k in ("number", "drawNumber", "drawNo", "edition", "circulation"):
-            if k in obj and str(obj[k]).strip().isdigit():
-                val = int(str(obj[k]).strip())
-                if 100 <= val <= 9999999 and not (2000 <= val <= 2100):
-                    draw_id = str(val)
+    # API может возвращать как список, так и объект с полем content
+    draws = []
+    if isinstance(data, list):
+        draws = data
+    elif isinstance(data, dict):
+        for key in ("content", "items", "draws", "data"):
+            if key in data and isinstance(data[key], list):
+                draws = data[key]
+                break
+
+    for draw in draws:
+        if not isinstance(draw, dict):
+            continue
+
+        draw_num = None
+        for k in ("drawNum", "number", "drawNumber", "edition", "drawId"):
+            if k in draw and str(draw[k]).strip().isdigit():
+                draw_num = str(draw[k]).strip().lstrip("0") or "0"
+                break
+
+        nums = None
+        # Ищем массив чисел в combination.main
+        comb = draw.get("combination")
+        if isinstance(comb, dict) and isinstance(comb.get("main"), list):
+            nums = [int(x) for x in comb["main"] if str(x).strip().isdigit()]
+
+        # Если не нашли, пробуем другие поля
+        if not nums:
+            for key in ("winningNumbers", "numbers", "balls", "result", "combination"):
+                val = draw.get(key)
+                if isinstance(val, list):
+                    nums = [int(x) for x in val if str(x).strip().isdigit()]
                     break
 
-        if draw_id:
-            total = None
-            for k in ("sum", "total", "winningSum", "sumValue", "resultSum"):
-                if k in obj and str(obj[k]).strip().isdigit():
-                    val = int(str(obj[k]).strip())
-                    if 6 <= val <= 36:
-                        total = val
-                        break
+        if draw_num and nums and len(nums) >= 1:
+            total = sum(nums)
+            # Проверяем, что сумма в диапазоне 6..36 (для Суммы Фортуны)
+            if 6 <= total <= 36:
+                result.append((draw_num, total))
 
-            if total is None:
-                for k in ("numbers", "dice", "balls", "combination", "winningCombination", "result"):
-                    if k in obj and isinstance(obj[k], list):
-                        vals = []
-                        for x in obj[k]:
-                            s = str(x).strip()
-                            if s.isdigit():
-                                vals.append(int(s))
-                        if len(vals) >= 2 and all(1 <= v <= 6 for v in vals):
-                            sm = sum(vals)
-                            if 6 <= sm <= 36:
-                                total = sm
-                                break
-
-            if total is not None:
-                out[draw_id] = total
-
-        for v in obj.values():
-            walk_json_for_fortune(v, out)
-    elif isinstance(obj, list):
-        for it in obj:
-            walk_json_for_fortune(it, out)
-
-def parse_fortune_html(html_text: str) -> List[Tuple[str, int]]:
-    found: Dict[str, int] = {}
-
-    m_nd = re.search(
-        r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
-        html_text,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if m_nd:
-        try:
-            payload = json.loads(m_nd.group(1))
-            walk_json_for_fortune(payload, found)
-        except Exception as e:
-            logging.warning(f"__NEXT_DATA__ parse error: {e}")
-
-    text = strip_html(html_text)
-    for m in re.finditer(r"Тираж\s*0*(\d{3,7})[\s\S]{0,400}?Сумма\s*(\d{1,2})", text, re.IGNORECASE):
-        did = str(int(m.group(1)))
-        val = int(m.group(2))
-        if 6 <= val <= 36:
-            found[did] = val
-
-    res = sorted(((k, v) for k, v in found.items()), key=lambda x: int(x[0]), reverse=True)
-    return res
+    return result
 
 async def fetch_latest_draws() -> List[Tuple[str, int]]:
-    global LAST_POLL_TIME, LAST_ERROR
-    LAST_POLL_TIME = time.time()
-    async with aiohttp.ClientSession() as session:
-        for url in URLS:
-            try:
-                async with session.get(
-                    url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=20), allow_redirects=True
-                ) as r:
-                    if r.status != 200:
-                        LAST_ERROR = f"HTTP {r.status} на {url}"
-                        continue
-                    html_text = await r.text()
-                    draws = parse_fortune_html(html_text)
-                    if draws:
-                        merge_archive(draws)
-                        LAST_ERROR = "—"
-                        return draws
-                    else:
-                        LAST_ERROR = f"Не нашёл тиражи на {url} (длина HTML {len(html_text)})"
-            except Exception as e:
-                LAST_ERROR = f"{type(e).__name__}: {e}"
-                logging.warning(f"Fetch error {url}: {e}")
-    return []
+    global LAST_ERROR
+    try:
+        async with aiohttp.ClientSession() as session:
+            params = {"page": 0, "size": 50}
+            async with session.get(
+                API_URL,
+                headers=HEADERS,
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as r:
+                if r.status != 200:
+                    LAST_ERROR = f"HTTP {r.status} от API"
+                    logging.warning(LAST_ERROR)
+                    return []
+                data = await r.json()
+    except Exception as e:
+        LAST_ERROR = f"{type(e).__name__}: {e}"
+        logging.warning(f"Ошибка запроса к API: {e}")
+        return []
+
+    draws = parse_api_response(data)
+    if draws:
+        merge_archive(draws)
+        LAST_ERROR = "—"
+    else:
+        LAST_ERROR = "API вернул данные, но не удалось извлечь тиражи"
+
+    return draws
 
 # ================== КОМБИНАЦИИ ==================
 def generate_combos(archive: List[Tuple[str, int]]) -> str:
     if not archive:
-        return "⚠️ Архив пуст. Подождите пару минут или проверьте доступ к nloto.ru."
+        return "⚠️ Архив пуст. Подождите пару минут или проверьте доступ к API."
 
     data = archive[:200]
     sums = [s for _, s in data]
     n = len(sums)
     freq = Counter(sums)
 
+    # 1) «Горячая» — взвешенная частота (свежие чуть важнее)
     weighted = Counter()
     for idx, s in enumerate(sums):
         weight = 1.3 if idx < 30 else (1.1 if idx < 80 else 1.0)
         weighted[s] += weight
     hot = weighted.most_common(1)[0][0]
 
+    # 2) «Возврат» — сумма, которая давно не выпадала (в диапазоне 10..32)
     last_seen = {}
     for idx, s in enumerate(sums):
         if s not in last_seen:
@@ -212,6 +188,7 @@ def generate_combos(archive: List[Tuple[str, int]]) -> str:
     else:
         cold = max(range(10, 33), key=lambda x: last_seen.get(x, 0))
 
+    # 3) «Баланс» — ближе к среднему/ожидаемому (~21) и не совпадает с hot/cold
     mean_val = sum(sums) / n if n else 21.0
     forbidden = {hot, cold}
     balance_candidates = [s for s in range(8, 35) if s not in forbidden]
@@ -235,11 +212,12 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 def clean_cmd(text: str) -> str:
-    # убираем @имябота у команды, если написали в группе
     parts = text.strip().lower().split()
     if not parts:
         return ""
     first = parts[0].split("@")[0]
+    if first.startswith("/"):
+        first = "!" + first[1:]
     if len(parts) > 1:
         return first + " " + " ".join(parts[1:])
     return first
@@ -248,7 +226,7 @@ def clean_cmd(text: str) -> str:
 async def cmd_start(message: Message):
     await message.answer(
         "🟢 Бот «Сумма Фортуны» запущен и на связи.\n\n"
-        "Команды:\n"
+        "Команды (можно с ! или /):\n"
         "!пинг или !жив — проверка\n"
         "!архив (или !архив 20) — архив тиражей\n"
         "!итог — последний тираж\n"
@@ -262,11 +240,11 @@ async def on_msg(message: Message):
     try:
         text_low = clean_cmd(message.text or "")
 
-        if text_low in ("!пинг", "!жив", "пинг", "жив", "/ping"):
+        if text_low in ("!пинг", "!жив", "пинг", "жив", "!ping"):
             await message.reply("🟢 Я жив! Связь с ботом есть.")
             return
 
-        if text_low in ("!статус", "!диаг", "/status"):
+        if text_low in ("!статус", "!диаг", "!status"):
             uptime = int(time.time() - START_TIME)
             mins, secs = divmod(uptime, 60)
             hours, mins = divmod(mins, 60)
@@ -308,7 +286,7 @@ async def on_msg(message: Message):
             await message.answer(text)
             return
 
-        if text_low == "!итог":
+        if text_low in ("!итог", "!itog"):
             await fetch_latest_draws()
             archive = get_archive_sorted()
             if not archive:
@@ -318,7 +296,7 @@ async def on_msg(message: Message):
             await message.reply(f"🍀 Сумма Фортуны\nТираж: {draw_id}\nСумма {s}")
             return
 
-        if text_low in ("!комба", "!комбы", "!комбинации"):
+        if text_low in ("!комба", "!комбы", "!комбинации", "!comba"):
             msg = await message.reply("🧠 Загружаю архив и анализирую...")
             await fetch_latest_draws()
             archive = get_archive_sorted()
@@ -326,7 +304,7 @@ async def on_msg(message: Message):
             await msg.edit_text(res)
             return
 
-        await message.reply("Команды: !пинг, !статус, !архив, !итог, !комба")
+        await message.reply("Команды: /пинг или !пинг, /статус, /архив, /итог, /комба")
     except Exception as e:
         LAST_ERROR = f"{type(e).__name__}: {e}"
         logging.error(f"Handler error: {e}")
@@ -338,15 +316,11 @@ async def on_msg(message: Message):
 async def polling_loop():
     global LAST_ERROR
     await asyncio.sleep(5)
-    last_heartbeat = time.time()
     while True:
         try:
             await fetch_latest_draws()
-            now = time.time()
-            if now - last_heartbeat >= 300:
-                last_heartbeat = now
-                arch = get_archive_sorted()
-                logging.info(f"💓 HEARTBEAT: в архиве {len(arch)} тиражей, ошибка={LAST_ERROR}")
+            arch = get_archive_sorted()
+            logging.info(f"💓 HEARTBEAT: в архиве {len(arch)} тиражей, ошибка={LAST_ERROR}")
         except Exception as e:
             LAST_ERROR = f"{type(e).__name__}: {e}"
             logging.error(f"Poll error: {e}")
