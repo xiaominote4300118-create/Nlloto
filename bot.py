@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import os
-import random
+import re
 import time
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,7 +30,6 @@ except Exception:
     DATA_DIR = "."
 DATA_FILE = os.path.join(DATA_DIR, "fortune_data.json")
 
-# API Национальной лотереи для "Суммы Фортуны"
 API_URL = "https://nloto.ru/api/v2/products/104011/draws/history"
 
 HEADERS = {
@@ -46,6 +45,7 @@ HEADERS = {
 
 START_TIME = time.time()
 LAST_ERROR = "—"
+LAST_API_SNIPPET = ""
 
 # ================== ХРАНИЛИЩЕ ==================
 def load_data() -> dict:
@@ -70,7 +70,6 @@ def merge_archive(found: List[Tuple[str, int]]) -> None:
     arch = d["archive"]
     for draw_id, s in found:
         arch[str(draw_id)] = int(s)
-    # Оставляем 300 последних тиражей
     items = sorted(arch.items(), key=lambda kv: int(kv[0]), reverse=True)[:300]
     d["archive"] = {k: v for k, v in items}
     save_data(d)
@@ -80,58 +79,97 @@ def get_archive_sorted() -> List[Tuple[str, int]]:
     items = sorted(d["archive"].items(), key=lambda kv: int(kv[0]), reverse=True)
     return [(k, int(v)) for k, v in items]
 
-# ================== ПАРСИНГ JSON API ==================
-def parse_api_response(data: Any) -> List[Tuple[str, int]]:
-    """
-    Извлекает из ответа API список (номер тиража, сумма).
-    Сумма считается как сумма чисел в combination.main.
-    """
-    result: List[Tuple[str, int]] = []
+# ================== УНИВЕРСАЛЬНЫЙ ПАРСИНГ API ==================
+def find_numbers_in_obj(obj: Any) -> List[int]:
+    """Рекурсивно собирает все числа из объекта (списки, вложенные словари)."""
+    nums: List[int] = []
 
-    # API может возвращать как список, так и объект с полем content
-    draws = []
+    def walk(x: Any) -> None:
+        if isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for it in x:
+                walk(it)
+        elif isinstance(x, (int, float)):
+            iv = int(x)
+            if 0 <= iv <= 99:
+                nums.append(iv)
+        elif isinstance(x, str):
+            s = x.strip()
+            if s.isdigit():
+                iv = int(s)
+                if 0 <= iv <= 99:
+                    nums.append(iv)
+
+    walk(obj)
+    return nums
+
+def parse_api_response(data: Any) -> Tuple[List[Tuple[str, int]], Optional[str]]:
+    """
+    Возвращает (список тиражей, отладочный фрагмент).
+    Ищет тиражи в любых списках (content, items, draws, data) и для каждого
+    пытается вытащить номер и сумму чисел.
+    """
+    draws: List[Any] = []
     if isinstance(data, list):
         draws = data
     elif isinstance(data, dict):
-        for key in ("content", "items", "draws", "data"):
+        for key in ("content", "items", "draws", "data", "result"):
             if key in data and isinstance(data[key], list):
                 draws = data[key]
                 break
+
+    result: List[Tuple[str, int]] = []
+    snippet_parts: List[str] = []
 
     for draw in draws:
         if not isinstance(draw, dict):
             continue
 
+        # 1) номер тиража
         draw_num = None
-        for k in ("drawNum", "number", "drawNumber", "edition", "drawId"):
+        for k in ("drawNum", "number", "drawNumber", "edition", "drawId", "id"):
             if k in draw and str(draw[k]).strip().isdigit():
                 draw_num = str(draw[k]).strip().lstrip("0") or "0"
                 break
 
-        nums = None
-        # Ищем массив чисел в combination.main
-        comb = draw.get("combination")
-        if isinstance(comb, dict) and isinstance(comb.get("main"), list):
-            nums = [int(x) for x in comb["main"] if str(x).strip().isdigit()]
+        if not draw_num:
+            continue
 
-        # Если не нашли, пробуем другие поля
-        if not nums:
-            for key in ("winningNumbers", "numbers", "balls", "result", "combination"):
-                val = draw.get(key)
-                if isinstance(val, list):
-                    nums = [int(x) for x in val if str(x).strip().isdigit()]
-                    break
-
-        if draw_num and nums and len(nums) >= 1:
-            total = sum(nums)
-            # Проверяем, что сумма в диапазоне 6..36 (для Суммы Фортуны)
+        # 2) ищем любые числа в объекте тиража
+        all_nums = find_numbers_in_obj(draw)
+        # Отфильтровываем возможные технические ID/годы, оставляем числа 1..6 для кубиков или 1..99
+        # Но для "Суммы Фортуны" числа обычно 1..6 (кубики)
+        dice_nums = [n for n in all_nums if 1 <= n <= 6]
+        if len(dice_nums) >= 3:
+            total = sum(dice_nums)
             if 6 <= total <= 36:
                 result.append((draw_num, total))
+                if len(snippet_parts) < 3:
+                    snippet_parts.append(f"тираж {draw_num}: числа {dice_nums[:6]} -> сумма {total}")
+                continue
 
-    return result
+        # Если чисел 1..6 не нашлось, возможно, это уже готовая сумма или другие числа
+        # Ищем поля с суммой
+        total_val = None
+        for k in ("sum", "total", "winningSum", "sumValue", "resultSum", "score"):
+            if k in draw and str(draw[k]).strip().isdigit():
+                val = int(str(draw[k]).strip())
+                if 6 <= val <= 36:
+                    total_val = val
+                    break
+        if total_val is not None:
+            result.append((draw_num, total_val))
+            if len(snippet_parts) < 3:
+                snippet_parts.append(f"тираж {draw_num}: сумма {total_val} (из поля)")
+            continue
+
+    debug_snippet = " | ".join(snippet_parts[:3]) if snippet_parts else "нет распознанных тиражей"
+    return result, debug_snippet
 
 async def fetch_latest_draws() -> List[Tuple[str, int]]:
-    global LAST_ERROR
+    global LAST_ERROR, LAST_API_SNIPPET
     try:
         async with aiohttp.ClientSession() as session:
             params = {"page": 0, "size": 50}
@@ -151,7 +189,9 @@ async def fetch_latest_draws() -> List[Tuple[str, int]]:
         logging.warning(f"Ошибка запроса к API: {e}")
         return []
 
-    draws = parse_api_response(data)
+    draws, snippet = parse_api_response(data)
+    LAST_API_SNIPPET = snippet
+
     if draws:
         merge_archive(draws)
         LAST_ERROR = "—"
@@ -170,14 +210,12 @@ def generate_combos(archive: List[Tuple[str, int]]) -> str:
     n = len(sums)
     freq = Counter(sums)
 
-    # 1) «Горячая» — взвешенная частота (свежие чуть важнее)
     weighted = Counter()
     for idx, s in enumerate(sums):
         weight = 1.3 if idx < 30 else (1.1 if idx < 80 else 1.0)
         weighted[s] += weight
     hot = weighted.most_common(1)[0][0]
 
-    # 2) «Возврат» — сумма, которая давно не выпадала (в диапазоне 10..32)
     last_seen = {}
     for idx, s in enumerate(sums):
         if s not in last_seen:
@@ -188,7 +226,6 @@ def generate_combos(archive: List[Tuple[str, int]]) -> str:
     else:
         cold = max(range(10, 33), key=lambda x: last_seen.get(x, 0))
 
-    # 3) «Баланс» — ближе к среднему/ожидаемому (~21) и не совпадает с hot/cold
     mean_val = sum(sums) / n if n else 21.0
     forbidden = {hot, cold}
     balance_candidates = [s for s in range(8, 35) if s not in forbidden]
@@ -231,7 +268,7 @@ async def cmd_start(message: Message):
         "!архив (или !архив 20) — архив тиражей\n"
         "!итог — последний тираж\n"
         "!комба — 3 комбинации по 200 тиражам\n"
-        "!статус или !диаг — диагностика"
+        "!статус или !диаг — диагностика (показывает отладку API)"
     )
 
 @dp.message(F.text)
@@ -256,6 +293,7 @@ async def on_msg(message: Message):
                 f"Тиражей в архиве: {len(arch)}\n"
                 f"Последний: {last_draw}\n"
                 f"Последняя ошибка: {LAST_ERROR}\n"
+                f"Отладка API: {LAST_API_SNIPPET}\n"
                 f"Интервал опроса: {CHECK_INTERVAL} сек"
             )
             return
@@ -269,7 +307,7 @@ async def on_msg(message: Message):
             await fetch_latest_draws()
             archive = get_archive_sorted()
             if not archive:
-                await message.reply(f"⚠️ Не удалось получить архив.\nПричина: {LAST_ERROR}")
+                await message.reply(f"⚠️ Не удалось получить архив.\nПричина: {LAST_ERROR}\nОтладка: {LAST_API_SNIPPET}")
                 return
 
             lines = [f"🍀 Архив «Сумма Фортуны» ({min(limit, len(archive))} тиражей):"]
@@ -290,7 +328,7 @@ async def on_msg(message: Message):
             await fetch_latest_draws()
             archive = get_archive_sorted()
             if not archive:
-                await message.reply(f"⚠️ Не удалось получить последний тираж.\nПричина: {LAST_ERROR}")
+                await message.reply(f"⚠️ Не удалось получить последний тираж.\nПричина: {LAST_ERROR}\nОтладка: {LAST_API_SNIPPET}")
                 return
             draw_id, s = archive[0]
             await message.reply(f"🍀 Сумма Фортуны\nТираж: {draw_id}\nСумма {s}")
@@ -320,7 +358,7 @@ async def polling_loop():
         try:
             await fetch_latest_draws()
             arch = get_archive_sorted()
-            logging.info(f"💓 HEARTBEAT: в архиве {len(arch)} тиражей, ошибка={LAST_ERROR}")
+            logging.info(f"💓 HEARTBEAT: в архиве {len(arch)} тиражей, ошибка={LAST_ERROR}, debug={LAST_API_SNIPPET}")
         except Exception as e:
             LAST_ERROR = f"{type(e).__name__}: {e}"
             logging.error(f"Poll error: {e}")
