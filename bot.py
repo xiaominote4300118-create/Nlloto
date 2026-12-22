@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,7 +29,8 @@ except Exception:
     DATA_DIR = "."
 DATA_FILE = os.path.join(DATA_DIR, "fortune_data.json")
 
-API_URL = "https://nloto.ru/api/v2/products/104011/draws/history"
+# Правильный product_id для "Сумма Фортуны"
+API_URL = "https://nloto.ru/api/v2/products/110052/draws/history"
 
 HEADERS = {
     "User-Agent": (
@@ -79,43 +79,39 @@ def get_archive_sorted() -> List[Tuple[str, int]]:
     items = sorted(d["archive"].items(), key=lambda kv: int(kv[0]), reverse=True)
     return [(k, int(v)) for k, v in items]
 
-# ================== УНИВЕРСАЛЬНЫЙ ПАРСИНГ API ==================
-def find_numbers_in_obj(obj: Any) -> List[int]:
-    """Рекурсивно собирает все числа из объекта (списки, вложенные словари)."""
-    nums: List[int] = []
-
-    def walk(x: Any) -> None:
-        if isinstance(x, dict):
-            for v in x.values():
-                walk(v)
-        elif isinstance(x, list):
-            for it in x:
-                walk(it)
-        elif isinstance(x, (int, float)):
-            iv = int(x)
-            if 0 <= iv <= 99:
-                nums.append(iv)
-        elif isinstance(x, str):
-            s = x.strip()
-            if s.isdigit():
-                iv = int(s)
-                if 0 <= iv <= 99:
-                    nums.append(iv)
-
-    walk(obj)
-    return nums
-
-def parse_api_response(data: Any) -> Tuple[List[Tuple[str, int]], Optional[str]]:
+# ================== ПАРСИНГ JSON API ==================
+def extract_draw_sum(draw: dict) -> Optional[int]:
     """
-    Возвращает (список тиражей, отладочный фрагмент).
-    Ищет тиражи в любых списках (content, items, draws, data) и для каждого
-    пытается вытащить номер и сумму чисел.
+    Извлекает сумму из объекта тиража.
+    Сначала ищем complexGames[].sum, затем считаем сумму combination.main.
     """
-    draws: List[Any] = []
+    # 1) Прямое поле sum в complexGames
+    cg = draw.get("complexGames")
+    if isinstance(cg, list):
+        for item in cg:
+            if isinstance(item, dict) and item.get("type") == "GUESS_SUM":
+                val = item.get("sum")
+                if isinstance(val, (int, float)) and 6 <= int(val) <= 36:
+                    return int(val)
+
+    # 2) Считаем сумму чисел из combination.main
+    comb = draw.get("combination")
+    if isinstance(comb, dict):
+        main = comb.get("main")
+        if isinstance(main, list) and len(main) >= 3:
+            nums = [int(x) for x in main if str(x).isdigit()]
+            total = sum(nums)
+            if 6 <= total <= 36:
+                return total
+
+    return None
+
+def parse_api_response(data: Any) -> Tuple[List[Tuple[str, int]], str]:
+    draws = []
     if isinstance(data, list):
         draws = data
     elif isinstance(data, dict):
-        for key in ("content", "items", "draws", "data", "result"):
+        for key in ("content", "items", "draws", "data"):
             if key in data and isinstance(data[key], list):
                 draws = data[key]
                 break
@@ -127,9 +123,8 @@ def parse_api_response(data: Any) -> Tuple[List[Tuple[str, int]], Optional[str]]
         if not isinstance(draw, dict):
             continue
 
-        # 1) номер тиража
         draw_num = None
-        for k in ("drawNum", "number", "drawNumber", "edition", "drawId", "id"):
+        for k in ("drawNum", "number", "drawNumber", "edition", "drawId"):
             if k in draw and str(draw[k]).strip().isdigit():
                 draw_num = str(draw[k]).strip().lstrip("0") or "0"
                 break
@@ -137,33 +132,11 @@ def parse_api_response(data: Any) -> Tuple[List[Tuple[str, int]], Optional[str]]
         if not draw_num:
             continue
 
-        # 2) ищем любые числа в объекте тиража
-        all_nums = find_numbers_in_obj(draw)
-        # Отфильтровываем возможные технические ID/годы, оставляем числа 1..6 для кубиков или 1..99
-        # Но для "Суммы Фортуны" числа обычно 1..6 (кубики)
-        dice_nums = [n for n in all_nums if 1 <= n <= 6]
-        if len(dice_nums) >= 3:
-            total = sum(dice_nums)
-            if 6 <= total <= 36:
-                result.append((draw_num, total))
-                if len(snippet_parts) < 3:
-                    snippet_parts.append(f"тираж {draw_num}: числа {dice_nums[:6]} -> сумма {total}")
-                continue
-
-        # Если чисел 1..6 не нашлось, возможно, это уже готовая сумма или другие числа
-        # Ищем поля с суммой
-        total_val = None
-        for k in ("sum", "total", "winningSum", "sumValue", "resultSum", "score"):
-            if k in draw and str(draw[k]).strip().isdigit():
-                val = int(str(draw[k]).strip())
-                if 6 <= val <= 36:
-                    total_val = val
-                    break
-        if total_val is not None:
-            result.append((draw_num, total_val))
+        total = extract_draw_sum(draw)
+        if total is not None:
+            result.append((draw_num, total))
             if len(snippet_parts) < 3:
-                snippet_parts.append(f"тираж {draw_num}: сумма {total_val} (из поля)")
-            continue
+                snippet_parts.append(f"тираж {draw_num}: сумма {total}")
 
     debug_snippet = " | ".join(snippet_parts[:3]) if snippet_parts else "нет распознанных тиражей"
     return result, debug_snippet
@@ -268,7 +241,7 @@ async def cmd_start(message: Message):
         "!архив (или !архив 20) — архив тиражей\n"
         "!итог — последний тираж\n"
         "!комба — 3 комбинации по 200 тиражам\n"
-        "!статус или !диаг — диагностика (показывает отладку API)"
+        "!статус или !диаг — диагностика"
     )
 
 @dp.message(F.text)
